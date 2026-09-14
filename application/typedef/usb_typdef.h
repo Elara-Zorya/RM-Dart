@@ -30,6 +30,11 @@
 #define ROBOT_CMD_DATA_RECEIVE_ID  ((uint8_t)0x01)
 #define PID_DEBUG_DATA_RECEIVE_ID  ((uint8_t)0x02)
 #define VIRTUAL_RC_DATA_RECEIVE_ID ((uint8_t)0x03)
+#define DART_TRANS_ANGLE_TEST_RECEIVE_ID ((uint8_t)0x04)
+
+#define DART_TRANS_TEST_CMD_STOP      ((uint8_t)0x00)
+#define DART_TRANS_TEST_CMD_RESERVED  ((uint8_t)0x01)
+#define DART_TRANS_TEST_CMD_CORRECT   ((uint8_t)0x02)
 // clang-format on
 
 typedef struct
@@ -387,6 +392,35 @@ typedef struct
     } __packed__ data;
     uint16_t checksum;
 } __packed__ ReceiveDataDart_s;
+
+// PC 交互控制 trans 3508 位置差测试数据包，数据段长度为9字节。
+typedef struct
+{
+    FrameHeader_t frame_header;  // 数据段id = 0x04
+    uint32_t sequence;
+    struct
+    {
+        uint8_t command;
+        float yaw_error_px;
+    } __packed__ data;
+    uint16_t checksum;
+} __packed__ ReceiveDataDartTransAngleTest_s;
+
+typedef struct
+{
+    uint32_t valid_count;
+    uint32_t crc8_error_count;
+    uint32_t crc16_error_count;
+    uint32_t length_error_count;
+    uint32_t missing_count;
+    uint32_t duplicate_count;
+    uint32_t last_sequence;
+    uint8_t last_command;
+    float last_yaw_error_px;
+    uint32_t last_receive_tick;
+} DartTransAngleTestRxDebug_t;
+
+extern volatile DartTransAngleTestRxDebug_t DART_TRANS_ANGLE_TEST_RX_DEBUG;
 
 // PID调参数据包
 typedef struct

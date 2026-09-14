@@ -108,6 +108,8 @@ static ReceiveDataDart_s RECEIVE_DART_DATA;
 static ReceiveDataPidDebug_s RECEIVE_PID_DEBUG_DATA;
 static ReceiveDataVirtualRc_s RECEIVE_VIRTUAL_RC_DATA;
 
+volatile DartTransAngleTestRxDebug_t DART_TRANS_ANGLE_TEST_RX_DEBUG;
+
 // 机器人控制指令数据
 RobotCmdData_t ROBOT_CMD_DATA;
 static RC_ctrl_t VIRTUAL_RC_CTRL;
@@ -228,6 +230,7 @@ static void UsbInit(void)
     memset(&RECEIVE_DART_DATA, 0, sizeof(ReceiveDataDart_s));
     memset(&RECEIVE_PID_DEBUG_DATA, 0, sizeof(ReceiveDataPidDebug_s));
     memset(&RECEIVE_VIRTUAL_RC_DATA, 0, sizeof(ReceiveDataVirtualRc_s));
+    memset((void *)&DART_TRANS_ANGLE_TEST_RX_DEBUG, 0, sizeof(DART_TRANS_ANGLE_TEST_RX_DEBUG));
     memset(&ROBOT_CMD_DATA, 0, sizeof(RobotCmdData_t));
     memset(&VIRTUAL_RC_CTRL, 0, sizeof(RC_ctrl_t));
 
@@ -443,6 +446,46 @@ static void UsbReceiveData(void)
                     case VIRTUAL_RC_DATA_RECEIVE_ID: {
                         memcpy(
                             &RECEIVE_VIRTUAL_RC_DATA, sof_address, sizeof(ReceiveDataVirtualRc_s));
+                    } break;
+                    case DART_TRANS_ANGLE_TEST_RECEIVE_ID: {
+                        if (data_len != 9 ||
+                            data_len + HEADER_SIZE + 2 != sizeof(ReceiveDataDartTransAngleTest_s)) {
+                            DART_TRANS_ANGLE_TEST_RX_DEBUG.length_error_count++;
+                            break;
+                        }
+
+                        if (!verify_CRC8_check_sum(sof_address, HEADER_SIZE)) {
+                            DART_TRANS_ANGLE_TEST_RX_DEBUG.crc8_error_count++;
+                            break;
+                        }
+
+                        if (!verify_CRC16_check_sum(
+                                sof_address, sizeof(ReceiveDataDartTransAngleTest_s))) {
+                            DART_TRANS_ANGLE_TEST_RX_DEBUG.crc16_error_count++;
+                            break;
+                        }
+
+                        uint32_t sequence;
+                        uint8_t command;
+                        float yaw_error_px;
+                        memcpy(&sequence, &sof_address[4], sizeof(sequence));
+                        memcpy(&command, &sof_address[8], sizeof(command));
+                        memcpy(&yaw_error_px, &sof_address[9], sizeof(yaw_error_px));
+
+                        if (DART_TRANS_ANGLE_TEST_RX_DEBUG.valid_count > 0) {
+                            if (sequence > DART_TRANS_ANGLE_TEST_RX_DEBUG.last_sequence + 1u) {
+                                DART_TRANS_ANGLE_TEST_RX_DEBUG.missing_count +=
+                                    sequence - DART_TRANS_ANGLE_TEST_RX_DEBUG.last_sequence - 1u;
+                            } else if (sequence < DART_TRANS_ANGLE_TEST_RX_DEBUG.last_sequence) {
+                                DART_TRANS_ANGLE_TEST_RX_DEBUG.duplicate_count++;
+                            }
+                        }
+
+                        DART_TRANS_ANGLE_TEST_RX_DEBUG.valid_count++;
+                        DART_TRANS_ANGLE_TEST_RX_DEBUG.last_sequence = sequence;
+                        DART_TRANS_ANGLE_TEST_RX_DEBUG.last_command = command;
+                        DART_TRANS_ANGLE_TEST_RX_DEBUG.last_yaw_error_px = yaw_error_px;
+                        DART_TRANS_ANGLE_TEST_RX_DEBUG.last_receive_tick = HAL_GetTick();
                     } break;
                     default:
                         break;
@@ -818,4 +861,20 @@ inline bool GetScCmdDartOn(void)
 {
     return ROBOT_CMD_DATA.dart.dart_on;
 }
+
+uint32_t GetDartTransAngleTestSequence(void)
+{
+    return DART_TRANS_ANGLE_TEST_RX_DEBUG.last_sequence;
+}
+
+uint8_t GetDartTransAngleTestCommand(void)
+{
+    return DART_TRANS_ANGLE_TEST_RX_DEBUG.last_command;
+}
+
+float GetDartTransAngleTestYawErrorPx(void)
+{
+    return DART_TRANS_ANGLE_TEST_RX_DEBUG.last_yaw_error_px;
+}
+
 /*------------------------------ End of File ------------------------------*/

@@ -114,12 +114,23 @@ void DartShootReference(void)
  */
 void DartShootConsole(void) 
 {
+#if DART_TRANS_ANGLE_TEST
+    shoot.shoot_motor_front[0].set.curr = 0.0f;
+    shoot.shoot_motor_front[1].set.curr = 0.0f;
+    shoot.shoot_motor_mid[0].set.curr = 0.0f;
+    shoot.shoot_motor_mid[1].set.curr = 0.0f;
+    shoot.shoot_motor_rear[0].set.curr = 0.0f;
+    shoot.shoot_motor_rear[1].set.curr = 0.0f;
+    return;
+#else
+
     shoot.shoot_motor_front[0].set.curr = PID_calc(&shoot.motor_speed_pid_front, shoot.motor_fdb.motor_speed_fdb_front, shoot.motor_ref.motor_speed_ref_front);
     shoot.shoot_motor_front[1].set.curr = PID_calc(&shoot.motor_speed_pid_front, shoot.motor_fdb.motor_speed_fdb_front, shoot.motor_ref.motor_speed_ref_front);
     shoot.shoot_motor_mid[0].set.curr = PID_calc(&shoot.motor_speed_pid_mid, shoot.motor_fdb.motor_speed_fdb_mid, shoot.motor_ref.motor_speed_ref_mid);
     shoot.shoot_motor_mid[1].set.curr = PID_calc(&shoot.motor_speed_pid_mid, shoot.motor_fdb.motor_speed_fdb_mid, shoot.motor_ref.motor_speed_ref_mid);
     shoot.shoot_motor_rear[0].set.curr = PID_calc(&shoot.motor_speed_pid_rear, shoot.motor_fdb.motor_speed_fdb_rear, shoot.motor_ref.motor_speed_ref_rear);
     shoot.shoot_motor_rear[1].set.curr = PID_calc(&shoot.motor_speed_pid_rear, shoot.motor_fdb.motor_speed_fdb_rear, shoot.motor_ref.motor_speed_ref_rear);
+#endif
 }
 
 /*-------------------- Send cmd --------------------*/
@@ -131,8 +142,15 @@ void DartShootConsole(void)
  */
 void DartShootSendCmd(void) 
 {
+#if DART_TRANS_ANGLE_TEST
+    CanCmdDjiMotor(SHOOT_CAN, SHOOT_STD_ID_1, 0, 0, 0, 0);
+    CanCmdDjiMotor(SHOOT_CAN, SHOOT_STD_ID_2, 0, 0, 0, 0);
+    return;
+#else
+
     CanCmdDjiMotor(SHOOT_CAN,SHOOT_STD_ID_1, -shoot.shoot_motor_front[0].set.curr, shoot.shoot_motor_front[1].set.curr, -shoot.shoot_motor_mid[0].set.curr, shoot.shoot_motor_mid[1].set.curr);
     CanCmdDjiMotor(SHOOT_CAN, SHOOT_STD_ID_2, -shoot.shoot_motor_rear[0].set.curr, shoot.shoot_motor_rear[1].set.curr, 0, 0);
+#endif
 }
 
 #endif  // CHASSIS_TYPE == DART_CHASSIS && DART_BOARD_TYPE == DART_BOARD_SHOOT

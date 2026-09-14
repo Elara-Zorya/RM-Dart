@@ -24,6 +24,15 @@
 #define DART_BOARD_TRANS   3  // 横移板：仅负责横移(trans)电机控制
 #define DART_BOARD_TYPE     DART_BOARD_MAIN  // ← 烧录前在此选择目标板
 
+// PC 交互控制 trans 3508 的测试模式：只允许 trans 电机输出。
+#define DART_TRANS_ANGLE_TEST 1
+#define DART_TRANS_TEST_TRAVEL_LIMIT_ANGLE (0.5235987756f)  // 30 degrees
+#define DART_TRANS_TEST_MAX_YAW_ERROR_PX (640.0f)
+#define DART_TRANS_TEST_CAMERA_FX_PX (1706.0f)
+#define DART_TRANS_TEST_ARRIVE_ANGLE (0.01745329252f)  // 1 degree
+#define DART_TRANS_TEST_MAX_SPEED (2.0f)
+#define DART_TRANS_TEST_MOTION_TIMEOUT_MS (3000u)
+
 // 底盘类型选择
 #define CHASSIS_TYPE DART_CHASSIS  // 选择底盘类型为飞镖
 
@@ -132,9 +141,9 @@
 #define SHOOT_STD_ID_2        (0x1FF)
 
 // 摩擦轮速度设定（rad/s，与 MOTOR_RPM_TO_SPEED 对应）
-#define SHOOT_READY_SPEED_FRONT (300.0f)
-#define SHOOT_READY_SPEED_MID (300.0f)
-#define SHOOT_READY_SPEED_REAR (600.0f)
+#define SHOOT_READY_SPEED_FRONT (150.0f)//300
+#define SHOOT_READY_SPEED_MID (150.0f)//300
+#define SHOOT_READY_SPEED_REAR (300.0f)//600
 
 // 发射持续时间（ms）：摩擦轮维持全速的时长
 #define SHOOT_LAUNCH_TIME   (300)

@@ -110,6 +110,29 @@ typedef struct
     uint32_t trans_last_time;
 } DartMain_s;
 
+typedef struct
+{
+    uint8_t enabled;
+    uint8_t startup_initialized;
+    uint8_t arrived;
+    uint8_t timed_out;
+    uint8_t feedback_valid;
+    uint32_t last_sequence;
+    uint32_t motion_start_tick;
+    float startup_angle;
+    float command_base_angle;
+    float yaw_error_px;
+    float delta_angle;
+    float target_angle;
+    float feedback_angle;
+    float angle_error;
+    float speed_ref;
+    float speed_fdb;
+    float current;
+} DartTransAngleTestDebug_t;
+
+extern volatile DartTransAngleTestDebug_t DART_TRANS_ANGLE_TEST_DEBUG;
+
 /* ==================== 对外接口 ==================== */
 extern void DartMainInit(void);
 extern void DartMainSetMode(void);

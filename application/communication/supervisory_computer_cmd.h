@@ -34,5 +34,9 @@ extern inline float GetVirtualRcCh(uint8_t channel);
 extern inline char GetVirtualRcSw(uint8_t channel);
 extern inline bool GetScCmdDartOn( void);
 
+extern uint32_t GetDartTransAngleTestSequence(void);
+extern uint8_t GetDartTransAngleTestCommand(void);
+extern float GetDartTransAngleTestYawErrorPx(void);
+
 #endif  // USB_H
 /*------------------------------ End of File ------------------------------*/
