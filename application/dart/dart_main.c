@@ -7,9 +7,9 @@
  *               第2层：feed—— chassis 到位后执行供弹
  *               第3层：trans—— feed 到位后执行横移
  *             CAN 帧分配：
- *               chassis → CAN1 + 0x1FF（ID4，M6020，独立帧）
+ *               chassis → CAN1 + 0x1FF（ID1，M6020，独立帧）
  *               feed    → CAN1 + 0x200（ID2，M2006，与 trans 合帧）
- *               trans   → CAN1 + 0x200（ID1，M3508，与 feed 合帧）
+ *               trans   → CAN1 + 0x200（ID3，M3508，与 feed 合帧）
  * @history
  *  Version    Date            Author          Modification
  *  V1.0.0     2025-2-27       HY            1. 由 dart_trans + dart_feed 重构合并
@@ -23,7 +23,9 @@
 */
 
 #include "dart_main.h"
+#include "dart_shoot.h"
 #include "robot_param.h"
+#include "remote_control.h"
 #include "usb_task.h"
 #include "usb_typdef.h"
 #include "bsp_buzzer.h"
@@ -59,8 +61,159 @@ volatile DartTransAngleTestDebug_t DART_TRANS_ANGLE_TEST_DEBUG;
 static uint32_t DART_TRANS_TEST_LAST_SEQUENCE;
 static bool DART_TRANS_TEST_HAVE_SEQUENCE;
 static fp32 DART_TRANS_TEST_TARGET_ANGLE;
+static uint8_t DART_TRANS_TEST_CONTROL_MODE;
+static uint8_t DART_TRANS_TEST_SYSTEM_STATE;
+static bool DART_TRANS_TEST_AIM_READY;
+static uint8_t DART_TRANS_TEST_LAST_LEFT_SWITCH;
 
 #define FEED_DELTA_MAX  2.0f
+#define DART_TRANS_TEST_MODE_STOP   ((uint8_t)0u)
+#define DART_TRANS_TEST_MODE_VISION ((uint8_t)1u)
+#define DART_TRANS_TEST_MODE_MANUAL ((uint8_t)2u)
+#define DART_TRANS_TEST_STATE_IDLE  ((uint8_t)0u)
+#define DART_TRANS_TEST_STATE_CYCLE ((uint8_t)1u)
+
+static void DartTransTestConsumeSequence(void)
+{
+    uint32_t sequence = GetDartTransAngleTestSequence();
+
+    if (!DART_TRANS_TEST_HAVE_SEQUENCE || sequence != DART_TRANS_TEST_LAST_SEQUENCE) {
+        DART_TRANS_TEST_LAST_SEQUENCE = sequence;
+        DART_TRANS_TEST_HAVE_SEQUENCE = true;
+        DART_TRANS_ANGLE_TEST_DEBUG.last_sequence = sequence;
+    }
+}
+
+static fp32 DartTransTestLimitTarget(fp32 target_angle)
+{
+    fp32 min_angle = DART_TRANS_ANGLE_TEST_DEBUG.startup_angle -
+                     DART_TRANS_TEST_TRAVEL_LIMIT_ANGLE;
+    fp32 max_angle = DART_TRANS_ANGLE_TEST_DEBUG.startup_angle +
+                     DART_TRANS_TEST_TRAVEL_LIMIT_ANGLE;
+
+    if (target_angle < min_angle)
+        return min_angle;
+    if (target_angle > max_angle)
+        return max_angle;
+    return target_angle;
+}
+
+static fp32 DartTransTestLimitManualInput(fp32 joystick_input)
+{
+    fp32 min_angle = DART_TRANS_ANGLE_TEST_DEBUG.startup_angle -
+                     DART_TRANS_TEST_TRAVEL_LIMIT_ANGLE;
+    fp32 max_angle = DART_TRANS_ANGLE_TEST_DEBUG.startup_angle +
+                     DART_TRANS_TEST_TRAVEL_LIMIT_ANGLE;
+
+    if ((DART.chassis_fdb.angle_fdb >= max_angle && joystick_input > 0.0f) ||
+        (DART.chassis_fdb.angle_fdb <= min_angle && joystick_input < 0.0f))
+        return 0.0f;
+    return joystick_input;
+}
+
+static void DartTransTestClearPids(void)
+{
+    PID_clear(&DART.chassis_angle_pid);
+    PID_clear(&DART.chassis_speed_pid);
+    PID_clear(&DART.feed_angle_pid);
+    PID_clear(&DART.feed_speed_pid);
+    PID_clear(&DART.trans_angle_pid);
+    PID_clear(&DART.trans_speed_pid);
+}
+
+static void DartTransTestResetCycleFlags(void)
+{
+    DART.chassis_move_flag = 0;
+    DART.chassis_done_flag = 0;
+    DART.feed_move_flag = 0;
+    DART.feed_done_flag = 0;
+    DART.feed_step = 0;
+    DART.trans_move_flag = 0;
+    DART.trans_done_flag = 0;
+    DART.trans_step = 0;
+    DART.feed_delay_start = 0;
+    DART.trans_delay_start = 0;
+}
+
+static void DartTransTestStopCycle(void)
+{
+    DART_TRANS_TEST_SYSTEM_STATE = DART_TRANS_TEST_STATE_IDLE;
+    DART_TRANS_TEST_AIM_READY = false;
+    DART.chassis_mode = CHASSIS_STOP;
+    DART.feed_mode = FEED_STOP;
+    DART.trans_mode = TRANS_STOP;
+    DartTransTestResetCycleFlags();
+    DartShootSetEnabled(false);
+    DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.system_state = DART_TRANS_TEST_STATE_IDLE;
+    DART_TRANS_ANGLE_TEST_DEBUG.cycle_active = 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.aim_ready = 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.joystick_input = 0.0f;
+    DartTransTestClearPids();
+}
+
+static void DartTransTestStartCycle(void)
+{
+    DART_TRANS_TEST_SYSTEM_STATE = DART_TRANS_TEST_STATE_CYCLE;
+    DART_TRANS_TEST_AIM_READY = false;
+    DART.chassis_mode = CHASSIS_STOP;
+    DART.feed_mode = FEED_STOP;
+    DART.trans_mode = TRANS_STOP;
+    DartTransTestResetCycleFlags();
+    DartShootSetEnabled(true);
+    DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.system_state = DART_TRANS_TEST_STATE_CYCLE;
+    DART_TRANS_ANGLE_TEST_DEBUG.cycle_active = 1;
+    DART_TRANS_ANGLE_TEST_DEBUG.aim_ready = 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.joystick_input = 0.0f;
+    DartTransTestClearPids();
+}
+
+static void DartTransTestUpdateCycle(void)
+{
+    DART.chassis_mode = CHASSIS_STOP;
+    DART.feed_mode = FEED_STOP;
+    DART.trans_mode = TRANS_STOP;
+    DART.chassis_move_flag = 0;
+    DART.chassis_done_flag = 1;
+    DartTransTestConsumeSequence();
+
+    if (DART.trans_done_flag) {
+        DartTransTestStopCycle();
+        return;
+    }
+
+    if (DART.feed_done_flag) {
+        DART.feed_mode = FEED_STOP;
+    } else if (DART.feed_step == 2 || DART.feed_step == 4) {
+        DART.feed_mode = FEED_STOP;
+    } else if (DART.feed_move_flag == 1) {
+        DART.feed_mode = FEED_ANGEL;
+    } else {
+        DART.feed_ref.angle_ref = DART.feed_fdb.angle_fdb + 11 * PI / 2;
+        DART.feed_step = 1;
+        DART.feed_move_flag = 1;
+        DART.feed_mode = FEED_ANGEL;
+    }
+
+    if (DART.feed_move_flag != 0) {
+        DART.trans_mode = TRANS_STOP;
+        return;
+    }
+
+    if (DART.trans_done_flag) {
+        DartTransTestStopCycle();
+    } else if (DART.trans_step == 2 || DART.trans_step == 4) {
+        DART.trans_mode = TRANS_STOP;
+    } else if (DART.trans_move_flag == 1) {
+        DART.trans_mode = TRANS_ANGEL;
+    } else {
+        DART.trans_ref.angle_ref = DART.trans_fdb.angle_fdb + 2 * PI;
+        DART.trans_step = 1;
+        DART.trans_move_flag = 1;
+        DART.trans_mode = TRANS_ANGEL;
+    }
+}
 
 /*-------------------- Init --------------------*/
 
@@ -103,6 +256,11 @@ void DartMainInit(void)
     DART_TRANS_TEST_LAST_SEQUENCE = 0;
     DART_TRANS_TEST_HAVE_SEQUENCE = false;
     DART_TRANS_TEST_TARGET_ANGLE = 0.0f;
+    DART_TRANS_TEST_CONTROL_MODE = DART_TRANS_TEST_MODE_STOP;
+    DART_TRANS_TEST_SYSTEM_STATE = DART_TRANS_TEST_STATE_IDLE;
+    DART_TRANS_TEST_AIM_READY = false;
+    DART_TRANS_TEST_LAST_LEFT_SWITCH = RC_SW_DOWN;
+    DartShootSetEnabled(false);
 #endif
 }
 
@@ -127,40 +285,147 @@ void DartMainSetMode(void)
     DART.feed_mode = FEED_STOP;
     DART.trans_mode = TRANS_STOP;
     DART.chassis_move_flag = 0;
-    DART.feed_move_flag = 0;
-    DART.trans_move_flag = 0;
 
+    bool rc_online = !GetRcOffline();
+    uint8_t rc_switch = (uint8_t)GetDt7RcSw(DART_TRANS_TEST_ENABLE_SWITCH);
+    uint8_t left_switch = (uint8_t)GetDt7RcSw(DART_TRANS_TEST_CYCLE_SWITCH);
+    uint8_t control_mode = DART_TRANS_TEST_MODE_STOP;
+    if (rc_online && rc_switch == DART_TRANS_TEST_ENABLE_POSITION)
+        control_mode = DART_TRANS_TEST_MODE_VISION;
+    else if (rc_online && rc_switch == DART_TRANS_TEST_MANUAL_POSITION)
+        control_mode = DART_TRANS_TEST_MODE_MANUAL;
+
+    bool rc_enabled = rc_online && control_mode != DART_TRANS_TEST_MODE_STOP;
+    DART_TRANS_ANGLE_TEST_DEBUG.rc_online = rc_online ? 1 : 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.rc_switch = rc_switch;
+    DART_TRANS_ANGLE_TEST_DEBUG.rc_enabled = rc_enabled ? 1 : 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.control_mode = control_mode;
+    DART_TRANS_ANGLE_TEST_DEBUG.system_state = DART_TRANS_TEST_SYSTEM_STATE;
+    DART_TRANS_ANGLE_TEST_DEBUG.aim_ready = DART_TRANS_TEST_AIM_READY ? 1 : 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.cycle_active =
+        DART_TRANS_TEST_SYSTEM_STATE == DART_TRANS_TEST_STATE_CYCLE ? 1 : 0;
+    DART_TRANS_ANGLE_TEST_DEBUG.left_switch = left_switch;
+    DART_TRANS_ANGLE_TEST_DEBUG.right_switch = rc_switch;
+
+    if (!rc_online) {
+        DartTransTestConsumeSequence();
+        DartTransTestStopCycle();
+        DART_TRANS_TEST_LAST_LEFT_SWITCH = left_switch;
+        return;
+    }
+
+    if (left_switch == RC_SW_DOWN) {
+        DartTransTestConsumeSequence();
+        DartTransTestStopCycle();
+        DART_TRANS_TEST_LAST_LEFT_SWITCH = left_switch;
+        return;
+    }
+
+    if (DART_TRANS_TEST_SYSTEM_STATE == DART_TRANS_TEST_STATE_CYCLE) {
+        DART_TRANS_TEST_LAST_LEFT_SWITCH = left_switch;
+        DartTransTestUpdateCycle();
+        DART_TRANS_ANGLE_TEST_DEBUG.system_state = DART_TRANS_TEST_SYSTEM_STATE;
+        DART_TRANS_ANGLE_TEST_DEBUG.cycle_active =
+            DART_TRANS_TEST_SYSTEM_STATE == DART_TRANS_TEST_STATE_CYCLE ? 1 : 0;
+        DART_TRANS_ANGLE_TEST_DEBUG.aim_ready = DART_TRANS_TEST_AIM_READY ? 1 : 0;
+        return;
+    }
+
+    bool cycle_request = left_switch == RC_SW_UP &&
+                         DART_TRANS_TEST_LAST_LEFT_SWITCH != RC_SW_UP;
+    DART_TRANS_TEST_LAST_LEFT_SWITCH = left_switch;
+    if (cycle_request && control_mode == DART_TRANS_TEST_MODE_STOP &&
+        DART_TRANS_TEST_AIM_READY) {
+        DartTransTestStartCycle();
+        DartTransTestUpdateCycle();
+        DART_TRANS_ANGLE_TEST_DEBUG.system_state = DART_TRANS_TEST_SYSTEM_STATE;
+        DART_TRANS_ANGLE_TEST_DEBUG.cycle_active = 1;
+        return;
+    }
+
+    DartShootSetEnabled(false);
+
+    if (control_mode != DART_TRANS_TEST_CONTROL_MODE) {
+        uint8_t previous_control_mode = DART_TRANS_TEST_CONTROL_MODE;
+        bool enter_fire_ready = control_mode == DART_TRANS_TEST_MODE_STOP &&
+                                ((previous_control_mode == DART_TRANS_TEST_MODE_VISION &&
+                                  DART_TRANS_TEST_AIM_READY) ||
+                                 (previous_control_mode == DART_TRANS_TEST_MODE_MANUAL &&
+                                  DART_TRANS_ANGLE_TEST_DEBUG.startup_initialized &&
+                                  !DART.chassis_motor.offline));
+        DART_TRANS_TEST_CONTROL_MODE = control_mode;
+        DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
+        DART_TRANS_ANGLE_TEST_DEBUG.arrived = 0;
+        DART_TRANS_ANGLE_TEST_DEBUG.timed_out = 0;
+        DART_TRANS_ANGLE_TEST_DEBUG.joystick_input = 0.0f;
+        PID_clear(&DART.chassis_angle_pid);
+        PID_clear(&DART.chassis_speed_pid);
+
+        if (control_mode == DART_TRANS_TEST_MODE_MANUAL &&
+            DART_TRANS_ANGLE_TEST_DEBUG.startup_initialized &&
+            !DART.chassis_motor.offline) {
+            DART_TRANS_ANGLE_TEST_DEBUG.enabled = 1;
+            DART_TRANS_TEST_AIM_READY = false;
+        } else if (control_mode == DART_TRANS_TEST_MODE_VISION) {
+            DART_TRANS_TEST_AIM_READY = false;
+        } else {
+            DART_TRANS_TEST_AIM_READY = enter_fire_ready;
+        }
+    }
+
+    if (control_mode == DART_TRANS_TEST_MODE_STOP) {
+        DartTransTestConsumeSequence();
+        DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
+        PID_clear(&DART.chassis_angle_pid);
+        PID_clear(&DART.chassis_speed_pid);
+        return;
+    }
+
+    if (control_mode == DART_TRANS_TEST_MODE_MANUAL) {
+        DartTransTestConsumeSequence();
+
+        if (!DART_TRANS_ANGLE_TEST_DEBUG.startup_initialized || DART.chassis_motor.offline) {
+            DartTransTestStopCycle();
+            return;
+        }
+
+        fp32 joystick_input = GetDt7RcCh(RC_CH_RIGHT_HORIZONTAL);
+        if (fabsf(joystick_input) < DART_TRANS_TEST_MANUAL_DEADZONE)
+            joystick_input = 0.0f;
+        joystick_input = DartTransTestLimitManualInput(joystick_input);
+        if (joystick_input == 0.0f)
+            PID_clear(&DART.chassis_speed_pid);
+
+        DART_TRANS_ANGLE_TEST_DEBUG.joystick_input = joystick_input;
+        DART_TRANS_TEST_TARGET_ANGLE = DART.chassis_fdb.angle_fdb;
+        DART_TRANS_ANGLE_TEST_DEBUG.enabled = 1;
+        DART.chassis_mode = CHASSIS_ANGEL;
+        return;
+    }
+
+    DART_TRANS_ANGLE_TEST_DEBUG.joystick_input = 0.0f;
     uint32_t sequence = GetDartTransAngleTestSequence();
     if (!DART_TRANS_TEST_HAVE_SEQUENCE || sequence != DART_TRANS_TEST_LAST_SEQUENCE) {
         uint8_t command = GetDartTransAngleTestCommand();
+        DartTransTestConsumeSequence();
 
         if (command == DART_TRANS_TEST_CMD_STOP) {
-            DART_TRANS_TEST_LAST_SEQUENCE = sequence;
-            DART_TRANS_TEST_HAVE_SEQUENCE = true;
-            DART_TRANS_ANGLE_TEST_DEBUG.last_sequence = sequence;
             DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
-            DART.trans_mode = TRANS_STOP;
-            PID_clear(&DART.trans_angle_pid);
-            PID_clear(&DART.trans_speed_pid);
+            DART_TRANS_TEST_AIM_READY = false;
+            PID_clear(&DART.chassis_angle_pid);
+            PID_clear(&DART.chassis_speed_pid);
         } else if (command == DART_TRANS_TEST_CMD_CORRECT) {
             float yaw_error_px = GetDartTransAngleTestYawErrorPx();
 
             if (DART_TRANS_ANGLE_TEST_DEBUG.startup_initialized &&
-                !DART.trans_motor.offline &&
+                !DART.chassis_motor.offline &&
                 yaw_error_px >= -DART_TRANS_TEST_MAX_YAW_ERROR_PX &&
                 yaw_error_px <= DART_TRANS_TEST_MAX_YAW_ERROR_PX) {
-                float base_angle = DART.trans_fdb.angle_fdb;
-                float delta_angle = atanf(yaw_error_px / DART_TRANS_TEST_CAMERA_FX_PX);
+                float base_angle = DART.chassis_fdb.angle_fdb;
+                float delta_angle = atanf(yaw_error_px / DART_TRANS_TEST_CAMERA_FX_PX) *
+                                    DART_TRANS_TEST_ANGLE_GAIN;
                 float target_angle = base_angle + delta_angle;
-                float min_angle = DART_TRANS_ANGLE_TEST_DEBUG.startup_angle -
-                                  DART_TRANS_TEST_TRAVEL_LIMIT_ANGLE;
-                float max_angle = DART_TRANS_ANGLE_TEST_DEBUG.startup_angle +
-                                  DART_TRANS_TEST_TRAVEL_LIMIT_ANGLE;
-
-                if (target_angle < min_angle)
-                    target_angle = min_angle;
-                else if (target_angle > max_angle)
-                    target_angle = max_angle;
+                target_angle = DartTransTestLimitTarget(target_angle);
 
                 DART_TRANS_TEST_TARGET_ANGLE = target_angle;
                 DART_TRANS_ANGLE_TEST_DEBUG.last_sequence = sequence;
@@ -172,33 +437,28 @@ void DartMainSetMode(void)
                 DART_TRANS_ANGLE_TEST_DEBUG.arrived = 0;
                 DART_TRANS_ANGLE_TEST_DEBUG.timed_out = 0;
                 DART_TRANS_ANGLE_TEST_DEBUG.enabled = 1;
-                DART_TRANS_TEST_LAST_SEQUENCE = sequence;
-                DART_TRANS_TEST_HAVE_SEQUENCE = true;
-                PID_clear(&DART.trans_angle_pid);
-                PID_clear(&DART.trans_speed_pid);
+                DART_TRANS_TEST_AIM_READY = false;
+                PID_clear(&DART.chassis_angle_pid);
+                PID_clear(&DART.chassis_speed_pid);
             } else {
-                DART_TRANS_TEST_LAST_SEQUENCE = sequence;
-                DART_TRANS_TEST_HAVE_SEQUENCE = true;
-                DART_TRANS_ANGLE_TEST_DEBUG.last_sequence = sequence;
                 DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
-                DART.trans_mode = TRANS_STOP;
-                PID_clear(&DART.trans_angle_pid);
-                PID_clear(&DART.trans_speed_pid);
+                DART_TRANS_TEST_AIM_READY = false;
+                PID_clear(&DART.chassis_angle_pid);
+                PID_clear(&DART.chassis_speed_pid);
             }
         } else {
-            DART_TRANS_TEST_LAST_SEQUENCE = sequence;
-            DART_TRANS_TEST_HAVE_SEQUENCE = true;
-            DART_TRANS_ANGLE_TEST_DEBUG.last_sequence = sequence;
             DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
-            DART.trans_mode = TRANS_STOP;
+            DART_TRANS_TEST_AIM_READY = false;
+            PID_clear(&DART.chassis_angle_pid);
+            PID_clear(&DART.chassis_speed_pid);
         }
     }
 
     if (DART_TRANS_ANGLE_TEST_DEBUG.enabled) {
-        DART.trans_mode = TRANS_ANGEL;
-        DART.trans_ref.angle_ref = DART_TRANS_TEST_TARGET_ANGLE;
+        DART.chassis_mode = CHASSIS_ANGEL;
+        DART.chassis_ref.angle_ref = DART_TRANS_TEST_TARGET_ANGLE;
     } else {
-        DART.trans_mode = TRANS_STOP;
+        DART.chassis_mode = CHASSIS_STOP;
     }
     return;
 #else
@@ -360,7 +620,9 @@ void DartMainObserver(void)
     else if (DART.chassis_ecd_count == -FULL_COUNT)
         DART.chassis_ecd_count = FULL_COUNT - 1;
 
-    DART.chassis_fdb.angle_fdb = (DART.chassis_ecd_count * ECD_RANGE + DART.chassis_motor.fdb.ecd) * MOTOR_ECD_TO_ANGLE * DART.chassis_motor.direction;
+    DART.chassis_fdb.angle_fdb =
+        (DART.chassis_ecd_count * (ECD_RANGE + 1) + DART.chassis_motor.fdb.ecd) *
+        CHASSIS_ECD_TO_ANGLE * DART.chassis_motor.direction;
     DART.chassis_last_ecd      = DART.chassis_motor.fdb.ecd;
     DART.chassis_time          = osKernelSysTick();
 
@@ -391,9 +653,9 @@ void DartMainObserver(void)
     DART.trans_time          = osKernelSysTick();
 
 #if DART_TRANS_ANGLE_TEST
-    DART_TRANS_ANGLE_TEST_DEBUG.feedback_valid = DART.trans_motor.offline ? 0 : 1;
-    if (!DART_TRANS_ANGLE_TEST_DEBUG.startup_initialized && !DART.trans_motor.offline) {
-        DART_TRANS_ANGLE_TEST_DEBUG.startup_angle = DART.trans_fdb.angle_fdb;
+    DART_TRANS_ANGLE_TEST_DEBUG.feedback_valid = DART.chassis_motor.offline ? 0 : 1;
+    if (!DART_TRANS_ANGLE_TEST_DEBUG.startup_initialized && !DART.chassis_motor.offline) {
+        DART_TRANS_ANGLE_TEST_DEBUG.startup_angle = DART.chassis_fdb.angle_fdb;
         DART_TRANS_ANGLE_TEST_DEBUG.startup_initialized = 1;
     }
 #endif
@@ -412,11 +674,89 @@ void DartMainObserver(void)
 void DartMainReference(void)
 {
 #if DART_TRANS_ANGLE_TEST
+    DART.chassis_ref.speed_ref = STOP_SPEED;
+    DART.feed_ref.speed_ref = STOP_SPEED;
     DART.trans_ref.speed_ref = STOP_SPEED;
-    DART_TRANS_ANGLE_TEST_DEBUG.feedback_angle = DART.trans_fdb.angle_fdb;
+
+    if (DART_TRANS_TEST_SYSTEM_STATE == DART_TRANS_TEST_STATE_CYCLE) {
+        switch (DART.feed_mode) {
+        case FEED_STOP:
+            if (DART.feed_step == 2 &&
+                osKernelSysTick() - DART.feed_delay_start >= 3000) {
+                DART.feed_ref.angle_ref = DART.feed_fdb.angle_fdb + 7 * PI / 2;
+                DART.feed_step = 3;
+                DART.feed_move_flag = 1;
+                DART.feed_mode = FEED_ANGEL;
+            } else if (DART.feed_step == 4 &&
+                       osKernelSysTick() - DART.feed_delay_start >= 3000) {
+                DART.feed_ref.angle_ref = DART.feed_fdb.angle_fdb - 9 * PI;
+                DART.feed_step = 5;
+                DART.feed_move_flag = 1;
+                DART.feed_mode = FEED_ANGEL;
+            }
+            break;
+
+        case FEED_ANGEL:
+            if (fabsf(DART.feed_ref.angle_ref - DART.feed_fdb.angle_fdb) > ARRIVE_THRESHOLD) {
+                DART.feed_move_flag = 1;
+            } else if (DART.feed_step == 1) {
+                DART.feed_step = 2;
+                DART.feed_delay_start = osKernelSysTick();
+                DART.feed_mode = FEED_STOP;
+                DART.feed_move_flag = 1;
+            } else if (DART.feed_step == 3) {
+                DART.feed_step = 4;
+                DART.feed_delay_start = osKernelSysTick();
+                DART.feed_mode = FEED_STOP;
+                DART.feed_move_flag = 1;
+            } else {
+                DART.feed_move_flag = 0;
+                DART.feed_done_flag = 1;
+            }
+            break;
+
+        default:
+            break;
+        }
+
+        switch (DART.trans_mode) {
+        case TRANS_STOP:
+            if (DART.trans_step == 2 &&
+                osKernelSysTick() - DART.trans_delay_start >= 3000) {
+                DART.trans_ref.angle_ref = DART.trans_fdb.angle_fdb - 2 * PI;
+                DART.trans_step = 3;
+                DART.trans_move_flag = 1;
+                DART.trans_mode = TRANS_ANGEL;
+            }
+            break;
+
+        case TRANS_ANGEL:
+            if (fabsf(DART.trans_ref.angle_ref - DART.trans_fdb.angle_fdb) > ARRIVE_THRESHOLD) {
+                DART.trans_move_flag = 1;
+            } else if (DART.trans_step == 1) {
+                DART.trans_step = 2;
+                DART.trans_delay_start = osKernelSysTick();
+                DART.trans_mode = TRANS_STOP;
+                DART.trans_move_flag = 1;
+            } else {
+                DART.trans_move_flag = 0;
+                DART.trans_done_flag = 1;
+            }
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    if (DART_TRANS_TEST_SYSTEM_STATE != DART_TRANS_TEST_STATE_CYCLE &&
+        DART_TRANS_ANGLE_TEST_DEBUG.control_mode == DART_TRANS_TEST_MODE_MANUAL)
+        DART.chassis_ref.speed_ref = DART_TRANS_ANGLE_TEST_DEBUG.joystick_input *
+                                     DART_TRANS_TEST_MANUAL_MAX_SPEED_RPM;
+    DART_TRANS_ANGLE_TEST_DEBUG.feedback_angle = DART.chassis_fdb.angle_fdb;
     DART_TRANS_ANGLE_TEST_DEBUG.target_angle = DART_TRANS_TEST_TARGET_ANGLE;
-    DART_TRANS_ANGLE_TEST_DEBUG.angle_error = DART_TRANS_TEST_TARGET_ANGLE - DART.trans_fdb.angle_fdb;
-    DART_TRANS_ANGLE_TEST_DEBUG.speed_fdb = DART.trans_fdb.speed_fdb;
+    DART_TRANS_ANGLE_TEST_DEBUG.angle_error = DART_TRANS_TEST_TARGET_ANGLE - DART.chassis_fdb.angle_fdb;
+    DART_TRANS_ANGLE_TEST_DEBUG.speed_fdb = DART.chassis_fdb.speed_fdb;
     return;
 #else
 
@@ -550,51 +890,129 @@ void DartMainConsole(void)
     DART.chassis_motor.set.curr = 0.0f;
     DART.feed_motor.set.curr = 0.0f;
     DART.trans_motor.set.curr = 0.0f;
+    DART_TRANS_ANGLE_TEST_DEBUG.chassis_current = 0.0f;
+    DART_TRANS_ANGLE_TEST_DEBUG.feed_current = 0.0f;
+    DART_TRANS_ANGLE_TEST_DEBUG.trans_current = 0.0f;
 
-    if (!DART_TRANS_ANGLE_TEST_DEBUG.enabled || DART.trans_mode != TRANS_ANGEL) {
+    if (DART_TRANS_TEST_SYSTEM_STATE == DART_TRANS_TEST_STATE_CYCLE) {
+        PID_clear(&DART.chassis_angle_pid);
+        PID_clear(&DART.chassis_speed_pid);
+
+        if (DART.feed_mode == FEED_STOP) {
+            DART.feed_motor.set.curr = PID_calc(
+                &DART.feed_speed_pid, DART.feed_fdb.speed_fdb, DART.feed_ref.speed_ref);
+        } else if (DART.feed_mode == FEED_ANGEL) {
+            fp32 feed_delta = DART.feed_ref.angle_ref - DART.feed_fdb.angle_fdb;
+            if (feed_delta > FEED_DELTA_MAX)
+                feed_delta = FEED_DELTA_MAX;
+            else if (feed_delta < -FEED_DELTA_MAX)
+                feed_delta = -FEED_DELTA_MAX;
+            DART.feed_ref.speed_ref = PID_calc(&DART.feed_angle_pid, 0, feed_delta);
+            DART.feed_motor.set.curr = PID_calc(
+                &DART.feed_speed_pid, DART.feed_fdb.speed_fdb, DART.feed_ref.speed_ref);
+        }
+        DART.feed_motor.set.curr *= DART.feed_motor.direction;
+
+        if (DART.trans_mode == TRANS_STOP) {
+            DART.trans_motor.set.curr = PID_calc(
+                &DART.trans_speed_pid, DART.trans_fdb.speed_fdb, DART.trans_ref.speed_ref);
+        } else if (DART.trans_mode == TRANS_ANGEL) {
+            fp32 trans_delta = DART.trans_ref.angle_ref - DART.trans_fdb.angle_fdb;
+            if (trans_delta > FEED_DELTA_MAX)
+                trans_delta = FEED_DELTA_MAX;
+            else if (trans_delta < -FEED_DELTA_MAX)
+                trans_delta = -FEED_DELTA_MAX;
+            DART.trans_ref.speed_ref = PID_calc(&DART.trans_angle_pid, 0, trans_delta);
+            DART.trans_motor.set.curr = PID_calc(
+                &DART.trans_speed_pid, DART.trans_fdb.speed_fdb, DART.trans_ref.speed_ref);
+        }
+        DART.trans_motor.set.curr *= DART.trans_motor.direction;
+        DART_TRANS_ANGLE_TEST_DEBUG.speed_ref = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.current = DART.chassis_motor.set.curr;
+        DART_TRANS_ANGLE_TEST_DEBUG.chassis_current = DART.chassis_motor.set.curr;
+        DART_TRANS_ANGLE_TEST_DEBUG.feed_current = DART.feed_motor.set.curr;
+        DART_TRANS_ANGLE_TEST_DEBUG.trans_current = DART.trans_motor.set.curr;
+        return;
+    }
+
+    if (!DART_TRANS_ANGLE_TEST_DEBUG.enabled ||
+        DART_TRANS_TEST_SYSTEM_STATE != DART_TRANS_TEST_STATE_IDLE) {
+        PID_clear(&DART.chassis_angle_pid);
+        PID_clear(&DART.chassis_speed_pid);
+        PID_clear(&DART.feed_angle_pid);
+        PID_clear(&DART.feed_speed_pid);
         PID_clear(&DART.trans_angle_pid);
         PID_clear(&DART.trans_speed_pid);
         DART_TRANS_ANGLE_TEST_DEBUG.speed_ref = 0.0f;
         DART_TRANS_ANGLE_TEST_DEBUG.current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.chassis_current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.feed_current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.trans_current = 0.0f;
         return;
     }
+
+    if (DART_TRANS_ANGLE_TEST_DEBUG.control_mode == DART_TRANS_TEST_MODE_MANUAL) {
+        if (DART_TRANS_ANGLE_TEST_DEBUG.joystick_input != 0.0f) {
+            DART.chassis_motor.set.curr = PID_calc(
+                &DART.chassis_speed_pid, DART.chassis_fdb.speed_fdb,
+                DART.chassis_ref.speed_ref);
+            DART.chassis_motor.set.curr *= DART.chassis_motor.direction;
+        } else {
+            DART.chassis_motor.set.curr = 0.0f;
+            PID_clear(&DART.chassis_speed_pid);
+        }
+        DART_TRANS_ANGLE_TEST_DEBUG.speed_ref = DART.chassis_ref.speed_ref;
+        DART_TRANS_ANGLE_TEST_DEBUG.current = DART.chassis_motor.set.curr;
+        DART_TRANS_ANGLE_TEST_DEBUG.chassis_current = DART.chassis_motor.set.curr;
+        return;
+    }
+
+    fp32 angle_error = DART_TRANS_TEST_TARGET_ANGLE - DART.chassis_fdb.angle_fdb;
+    DART_TRANS_ANGLE_TEST_DEBUG.angle_error = angle_error;
 
     if (HAL_GetTick() - DART_TRANS_ANGLE_TEST_DEBUG.motion_start_tick >=
         DART_TRANS_TEST_MOTION_TIMEOUT_MS) {
         DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
         DART_TRANS_ANGLE_TEST_DEBUG.timed_out = 1;
-        DART.trans_mode = TRANS_STOP;
-        PID_clear(&DART.trans_angle_pid);
-        PID_clear(&DART.trans_speed_pid);
+        DART_TRANS_TEST_AIM_READY = false;
+        DART.chassis_mode = CHASSIS_STOP;
+        PID_clear(&DART.chassis_angle_pid);
+        PID_clear(&DART.chassis_speed_pid);
         DART_TRANS_ANGLE_TEST_DEBUG.speed_ref = 0.0f;
         DART_TRANS_ANGLE_TEST_DEBUG.current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.chassis_current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.feed_current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.trans_current = 0.0f;
         return;
     }
 
-    fp32 angle_error = DART_TRANS_TEST_TARGET_ANGLE - DART.trans_fdb.angle_fdb;
-    DART_TRANS_ANGLE_TEST_DEBUG.angle_error = angle_error;
     if (fabsf(angle_error) <= DART_TRANS_TEST_ARRIVE_ANGLE) {
         DART_TRANS_ANGLE_TEST_DEBUG.enabled = 0;
         DART_TRANS_ANGLE_TEST_DEBUG.arrived = 1;
-        DART.trans_mode = TRANS_STOP;
-        PID_clear(&DART.trans_angle_pid);
-        PID_clear(&DART.trans_speed_pid);
+        DART_TRANS_TEST_AIM_READY = true;
+        DART.chassis_mode = CHASSIS_STOP;
+        PID_clear(&DART.chassis_angle_pid);
+        PID_clear(&DART.chassis_speed_pid);
         DART_TRANS_ANGLE_TEST_DEBUG.speed_ref = 0.0f;
         DART_TRANS_ANGLE_TEST_DEBUG.current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.chassis_current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.feed_current = 0.0f;
+        DART_TRANS_ANGLE_TEST_DEBUG.trans_current = 0.0f;
         return;
     }
 
-    DART.trans_ref.speed_ref = PID_calc(&DART.trans_angle_pid, 0.0f, angle_error);
-    if (DART.trans_ref.speed_ref > DART_TRANS_TEST_MAX_SPEED)
-        DART.trans_ref.speed_ref = DART_TRANS_TEST_MAX_SPEED;
-    else if (DART.trans_ref.speed_ref < -DART_TRANS_TEST_MAX_SPEED)
-        DART.trans_ref.speed_ref = -DART_TRANS_TEST_MAX_SPEED;
+    DART.chassis_ref.speed_ref = PID_calc(&DART.chassis_angle_pid, 0.0f, angle_error);
+    if (DART.chassis_ref.speed_ref > DART_TRANS_TEST_MAX_SPEED)
+        DART.chassis_ref.speed_ref = DART_TRANS_TEST_MAX_SPEED;
+    else if (DART.chassis_ref.speed_ref < -DART_TRANS_TEST_MAX_SPEED)
+        DART.chassis_ref.speed_ref = -DART_TRANS_TEST_MAX_SPEED;
 
-    DART.trans_motor.set.curr = PID_calc(
-        &DART.trans_speed_pid, DART.trans_fdb.speed_fdb, DART.trans_ref.speed_ref);
-    DART.trans_motor.set.curr *= DART.trans_motor.direction;
-    DART_TRANS_ANGLE_TEST_DEBUG.speed_ref = DART.trans_ref.speed_ref;
-    DART_TRANS_ANGLE_TEST_DEBUG.current = DART.trans_motor.set.curr;
+    DART.chassis_motor.set.curr = PID_calc(
+        &DART.chassis_speed_pid, DART.chassis_fdb.speed_fdb, DART.chassis_ref.speed_ref);
+    DART.chassis_motor.set.curr *= DART.chassis_motor.direction;
+    DART_TRANS_ANGLE_TEST_DEBUG.speed_ref = DART.chassis_ref.speed_ref;
+    DART_TRANS_ANGLE_TEST_DEBUG.current = DART.chassis_motor.set.curr;
+    DART_TRANS_ANGLE_TEST_DEBUG.chassis_current = DART.chassis_motor.set.curr;
     return;
 #else
 
@@ -653,7 +1071,7 @@ void DartMainConsole(void)
  * @brief          发送控制量
  * @note           CAN 帧分配：
  *                   chassis(ID4) → CAN1 + 0x1FF（独立帧，M6020）
- *                   trans(ID1) + feed(ID2) → CAN1 + 0x200（合并帧，同一主控板）
+ *                   trans(ID3) + feed(ID2) → CAN1 + 0x200（合并帧，同一主控板）
  * @param[in]      none
  * @retval         none
  */

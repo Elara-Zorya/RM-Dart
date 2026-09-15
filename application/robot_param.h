@@ -27,7 +27,7 @@
 #include "robot_param_dart.h"  // 使用飞镖配置
 
 // 选择机器人的各种类型
-#define __RC_TYPE RC_ET08A         // 遥控器类型
+#define __RC_TYPE RC_DT7           // 遥控器类型：大疆 DT7/DR16，18字节 DBUS
 #define __DEVELOP 1                // 开发模式
 #define __DEBUG 0                  // 调试模式
 #define __TUNING 0                 // 调参模式

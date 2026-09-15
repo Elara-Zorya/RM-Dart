@@ -83,6 +83,7 @@ typedef struct
 } Shoot_s;
 
 extern void DartShootInit(void);
+extern void DartShootSetEnabled(bool enabled);
 extern void DartShootSetMode(void);
 extern void DartShootObserver(void);
 extern void DartShootReference(void);

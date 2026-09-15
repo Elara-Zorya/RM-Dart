@@ -117,6 +117,15 @@ typedef struct
     uint8_t arrived;
     uint8_t timed_out;
     uint8_t feedback_valid;
+    uint8_t rc_online;
+    uint8_t rc_switch;
+    uint8_t rc_enabled;
+    uint8_t control_mode;
+    uint8_t system_state;
+    uint8_t aim_ready;
+    uint8_t cycle_active;
+    uint8_t left_switch;
+    uint8_t right_switch;
     uint32_t last_sequence;
     uint32_t motion_start_tick;
     float startup_angle;
@@ -129,6 +138,10 @@ typedef struct
     float speed_ref;
     float speed_fdb;
     float current;
+    float chassis_current;
+    float feed_current;
+    float trans_current;
+    float joystick_input;
 } DartTransAngleTestDebug_t;
 
 extern volatile DartTransAngleTestDebug_t DART_TRANS_ANGLE_TEST_DEBUG;
